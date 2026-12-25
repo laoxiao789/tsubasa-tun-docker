@@ -1,7 +1,6 @@
 services:
   tsubasa-tun:
-    # Replace with your own GitHub username/repo after pushing to GitHub:
-    image: ghcr.io/YOUR_GITHUB_USERNAME/YOUR_REPO_NAME:latest
+    image: ghcr.io/laoxiao789/tsubasa-tun-docker:latest
     container_name: tsubasa-tun
     restart: unless-stopped
 
