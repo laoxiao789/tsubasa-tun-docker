@@ -1,0 +1,38 @@
+services:
+  tsubasa-tun:
+    # Replace with your own GitHub username/repo after pushing to GitHub:
+    image: ghcr.io/YOUR_GITHUB_USERNAME/YOUR_REPO_NAME:latest
+    container_name: tsubasa-tun
+    restart: unless-stopped
+
+    # Host networking avoids double NAT and cleanly supports port ranges (e.g. :15300-15307),
+    # IPv6 dual-stack, fake-TCP, and loopback control API access.
+    network_mode: host
+
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW # Required when using TSUBASA_TRANSPORT=faketcp or auto
+
+    devices:
+      - /dev/net/tun:/dev/net/tun
+
+    env_file:
+      - .env
+
+    # Give tsubasa-tun time on SIGTERM to revert NAT/routes/ip_forward and close TUN cleanly.
+    stop_grace_period: 20s
+
+    ulimits:
+      nofile:
+        soft: 1048576
+        hard: 1048576
+
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+    # Optional: mount a peers.toml or exit.toml file if using TSUBASA_PEERS_FILE / TSUBASA_CONFIG_FILE:
+    # volumes:
+    #   - ./peers.toml:/etc/tsubasa/peers.toml:ro

@@ -1,0 +1,270 @@
+name: Build and Push tsubasa-tun Docker Image
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+    paths-ignore:
+      - "README.md"
+      - ".env.example"
+  schedule:
+    # Check daily at 04:00 UTC for new upstream AFK-in-RL/tsubasa releases
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      tsubasa_version:
+        description: "Upstream AFK-in-RL/tsubasa release tag (e.g. v312.25 or latest)"
+        required: false
+        default: "latest"
+        type: string
+      force_rebuild:
+        description: "Rebuild and push even if the upstream version tag already exists in GHCR"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: docker-build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: AFK-in-RL/tsubasa
+
+jobs:
+  prepare:
+    name: Resolve upstream version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.resolve.outputs.version }}
+      ver_num: ${{ steps.resolve.outputs.ver_num }}
+      image_name: ${{ steps.resolve.outputs.image_name }}
+      tags: ${{ steps.resolve.outputs.tags }}
+      tag_latest: ${{ steps.resolve.outputs.tag_latest }}
+      should_build: ${{ steps.check.outputs.should_build }}
+    steps:
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve version and image tags
+        id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_VERSION: ${{ inputs.tsubasa_version || 'latest' }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          IMAGE_NAME="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+
+          if [[ "${REQUESTED_VERSION}" == "latest" || -z "${REQUESTED_VERSION}" ]]; then
+            RELEASE_JSON="$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest")"
+          else
+            REQ_TAG="v${REQUESTED_VERSION#v}"
+            RELEASE_JSON="$(curl -fsSL \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${UPSTREAM_REPO}/releases/tags/${REQ_TAG}")"
+          fi
+
+          TAG="$(echo "${RELEASE_JSON}" | jq -r '.tag_name')"
+          if [[ -z "${TAG}" || "${TAG}" == "null" ]]; then
+            echo "ERROR: Could not resolve upstream release tag" >&2
+            exit 1
+          fi
+          VER_NUM="${TAG#v}"
+          TAG="v${VER_NUM}"
+
+          # Confirm required Linux release assets exist before building.
+          for asset in \
+            "tsubasa-${VER_NUM}-linux-amd64.tar.gz" \
+            "tsubasa-${VER_NUM}-linux-arm64.tar.gz" \
+            "SHA256SUMS-${VER_NUM}"; do
+            if ! echo "${RELEASE_JSON}" | jq -e --arg a "${asset}" '.assets[] | select(.name == $a)' > /dev/null; then
+              echo "ERROR: Upstream release ${TAG} is missing asset ${asset}" >&2
+              exit 1
+            fi
+          done
+
+          TAG_LATEST="false"
+          if [[ "${REQUESTED_VERSION}" == "latest" || -z "${REQUESTED_VERSION}" ]]; then
+            if [[ "${GITHUB_EVENT_NAME}" == "schedule" || "${GITHUB_EVENT_NAME}" == "workflow_dispatch" || "${GITHUB_REF}" == "refs/heads/${DEFAULT_BRANCH}" ]]; then
+              TAG_LATEST="true"
+            fi
+          fi
+
+          TAGS="${IMAGE_NAME}:${TAG},${IMAGE_NAME}:${VER_NUM}"
+          if [[ "${TAG_LATEST}" == "true" ]]; then
+            TAGS="${TAGS},${IMAGE_NAME}:latest"
+          fi
+          if [[ "${GITHUB_EVENT_NAME}" == "push" ]]; then
+            SHORT_SHA="$(echo "${GITHUB_SHA}" | cut -c1-7)"
+            TAGS="${TAGS},${IMAGE_NAME}:sha-${SHORT_SHA}"
+          fi
+
+          {
+            echo "version=${TAG}"
+            echo "ver_num=${VER_NUM}"
+            echo "image_name=${IMAGE_NAME}"
+            echo "tags=${TAGS}"
+            echo "tag_latest=${TAG_LATEST}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Resolved ${UPSTREAM_REPO} ${TAG} -> ${TAGS}"
+
+      - name: Check if scheduled rebuild is needed
+        id: check
+        env:
+          IMAGE_NAME: ${{ steps.resolve.outputs.image_name }}
+          VERSION: ${{ steps.resolve.outputs.version }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || false }}
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" && "${FORCE_REBUILD}" != "true" ]]; then
+            if docker manifest inspect "${IMAGE_NAME}:${VERSION}" > /dev/null 2>&1; then
+              echo "Image ${IMAGE_NAME}:${VERSION} already exists; skipping scheduled build."
+              echo "should_build=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+          echo "should_build=true" >> "${GITHUB_OUTPUT}"
+
+  build:
+    name: Test, build, and push multi-arch image
+    needs: prepare
+    if: needs.prepare.outputs.should_build == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build amd64 image for smoke tests
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: tsubasa-tun:ci-test
+          build-args: |
+            TSUBASA_VERSION=${{ needs.prepare.outputs.version }}
+            TSUBASA_REPO=${{ env.UPSTREAM_REPO }}
+          cache-from: type=gha
+
+      - name: Run smoke tests
+        run: |
+          set -euo pipefail
+
+          echo "--- Binary version ---"
+          docker run --rm tsubasa-tun:ci-test -version
+
+          echo "--- Runtime tools and license notices ---"
+          docker run --rm tsubasa-tun:ci-test sh -c '
+            set -eu
+            ip -4 -j route > /dev/null
+            iptables --version
+            iptables-legacy --version
+            nft --version
+            test -f /usr/share/licenses/tsubasa/LICENSE
+            test -f /usr/share/licenses/tsubasa/NOTICE
+            test -f /usr/share/licenses/tsubasa/THIRD-PARTY-LICENSES.txt
+          '
+
+          echo "--- Share link generation via ENV ---"
+          LINK_OUT="$(docker run --rm \
+            -e TSUBASA_MODE=server \
+            -e TSUBASA_PASSWORD="ci-test-password-12345" \
+            -e TSUBASA_LINK="example.com" \
+            -e TSUBASA_LINK_ONLY=true \
+            tsubasa-tun:ci-test)"
+          echo "${LINK_OUT}" | grep -q '^tsubasa://'
+
+          echo "--- Legacy iptables backend selector ---"
+          docker run --rm \
+            -e TSUBASA_MODE=server \
+            -e TSUBASA_PASSWORD="ci-test-password-12345" \
+            -e TSUBASA_LINK="example.com" \
+            -e TSUBASA_LINK_ONLY=true \
+            -e IPTABLES_BACKEND=legacy \
+            tsubasa-tun:ci-test | grep -q '^tsubasa://'
+
+          echo "--- Inline TSUBASA_PEERS TOML ---"
+          PEERS_CONTENT=$'[alice]\npassword = "alice-secret-12345"\nips = ["10.9.0.2"]'
+          docker run --rm \
+            -e TSUBASA_MODE=server \
+            -e TSUBASA_LINK="example.com" \
+            -e TSUBASA_LINK_ONLY=true \
+            -e TSUBASA_PEERS="${PEERS_CONTENT}" \
+            tsubasa-tun:ci-test | grep -q '^alice  tsubasa://'
+
+          echo "--- Inline TSUBASA_CONFIG_CONTENT ---"
+          CFG_CONTENT=$'mode = "server"\ntun-addr = "10.9.0.1/24"\npassword = "cfg-secret-12345"'
+          docker run --rm \
+            -e TSUBASA_LINK="example.com" \
+            -e TSUBASA_LINK_ONLY=true \
+            -e TSUBASA_CONFIG_CONTENT="${CFG_CONTENT}" \
+            tsubasa-tun:ci-test | grep -q '^tsubasa://'
+
+          echo "--- Error guard: missing password ---"
+          if docker run --rm -e TSUBASA_MODE=server tsubasa-tun:ci-test > /dev/null 2>&1; then
+            echo "ERROR: Expected non-zero exit when password is missing" >&2
+            exit 1
+          fi
+
+          echo "--- Error guard: mutually exclusive obfs + look ---"
+          if docker run --rm \
+            -e TSUBASA_MODE=server \
+            -e TSUBASA_PASSWORD="ci-test-password-12345" \
+            -e TSUBASA_OBFS=true \
+            -e TSUBASA_LOOK=quic \
+            tsubasa-tun:ci-test > /dev/null 2>&1; then
+            echo "ERROR: Expected non-zero exit when both TSUBASA_OBFS and TSUBASA_LOOK are set" >&2
+            exit 1
+          fi
+
+          echo "All smoke tests passed."
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ needs.prepare.outputs.tags }}
+          labels: |
+            org.opencontainers.image.title=tsubasa-tun
+            org.opencontainers.image.description=Docker image for tsubasa-tun configured entirely via environment variables
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.version }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.licenses=PolyForm-Noncommercial-1.0.0
+          build-args: |
+            TSUBASA_VERSION=${{ needs.prepare.outputs.version }}
+            TSUBASA_REPO=${{ env.UPSTREAM_REPO }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

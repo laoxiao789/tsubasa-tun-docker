@@ -1,0 +1,9 @@
+.git
+.github
+.env
+.env.*
+!.env.example
+*.md
+!NOTICE
+!LICENSE
+docker-compose*.yml
